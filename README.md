@@ -25,9 +25,11 @@ volume level and mute state:
 thumb, plus Mute and Headphones checkboxes side-by-side.
 
 **Headphones GPIO:**
-- Checked → GPIO pin HIGH (amplifier enabled)
-- Unchecked → GPIO pin LOW (amplifier disabled)
-- Pin is configurable in `config.json` (default: GPIO 24)
+- Checked → headphones on (speaker off)
+- Unchecked → headphones off (speaker on)
+- Pin and polarity configurable in `config.json` (default: GPIO 24, active low)
+- Active low (default): LOW = headphones on — for detect-pin wiring with a series resistor
+- Active high: HIGH = headphones on — for external amplifier enable wiring
 - Uses `gpiozero.OutputDevice` (lgpio backend on Pi 5)
 - App runs normally if GPIO is unavailable — checkbox state is still persisted
 
@@ -91,12 +93,15 @@ desired.
   "volume": 70,
   "mute": false,
   "headphones": true,
-  "gpio_pin": 24
+  "gpio_pin": 24,
+  "gpio_active_high": false
 }
 ```
 
 Updated automatically when controls change. The `gpio_pin` field can be
-edited to use a different BCM pin.
+edited to use a different BCM pin. Set `gpio_active_high` to `true` for
+amplifier enable wiring (HIGH = headphones on) or `false` for detect-pin
+wiring (LOW = headphones on).
 
 ## Troubleshooting
 

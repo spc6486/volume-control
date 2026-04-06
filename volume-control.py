@@ -39,8 +39,9 @@ LOCK_FILE = os.path.join(CONFIG_DIR, ".lock")
 DEFAULT_CONFIG = {
     "volume": 70,         # 0-100
     "mute": False,
-    "headphones": True,   # True = GPIO HIGH (amp enabled)
-    "gpio_pin": 24,       # BCM pin for headphone amp
+    "headphones": True,   # True = headphones on (speaker off)
+    "gpio_pin": 24,       # BCM pin for headphone detect
+    "gpio_active_high": False,  # False = LOW enables headphones (detect-pin wiring)
 }
 
 # ---------------------------------------------------------------------------
@@ -135,13 +136,13 @@ def wpctl_get_state():
 _gpio_device = None
 _gpio_available = False
 
-def gpio_init(pin, initial_high):
+def gpio_init(pin, active_high, initial_on):
     """Try to grab GPIO pin as output. Never raises."""
     global _gpio_device, _gpio_available
     try:
         from gpiozero import OutputDevice
-        _gpio_device = OutputDevice(pin, active_high=True,
-                                    initial_value=initial_high)
+        _gpio_device = OutputDevice(pin, active_high=active_high,
+                                    initial_value=initial_on)
         _gpio_available = True
         return True
     except ImportError:
@@ -275,6 +276,89 @@ class VolumeWindow(Gtk.Window):
         self._updating = False
 
 # ---------------------------------------------------------------------------
+# Settings window
+# ---------------------------------------------------------------------------
+class SettingsWindow(Gtk.Window):
+    """GPIO configuration dialog."""
+
+    def __init__(self, app):
+        super().__init__(title="Volume Control Settings")
+        self.app = app
+        self.set_border_width(12)
+        self.set_keep_above(True)
+        self.set_resizable(False)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self._needs_restart = False
+
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.add(col)
+
+        # --- GPIO pin ---
+        pin_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pin_row.pack_start(Gtk.Label(label="GPIO Pin"), False, False, 0)
+        self.pin_spin = Gtk.SpinButton.new_with_range(0, 27, 1)
+        self.pin_spin.set_value(app.gpio_pin)
+        self.pin_spin.connect("value-changed", self._on_changed)
+        pin_row.pack_start(self.pin_spin, False, False, 0)
+        col.pack_start(pin_row, False, False, 0)
+
+        # --- Active high/low ---
+        mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mode_row.pack_start(Gtk.Label(label="GPIO Mode"), False, False, 0)
+        self.mode_combo = Gtk.ComboBoxText()
+        self.mode_combo.append("low", "Active Low (detect pin)")
+        self.mode_combo.append("high", "Active High (amp enable)")
+        self.mode_combo.set_active_id(
+            "high" if app.gpio_active_high else "low"
+        )
+        self.mode_combo.connect("changed", self._on_changed)
+        mode_row.pack_start(self.mode_combo, False, False, 0)
+        col.pack_start(mode_row, False, False, 0)
+
+        # --- Warning ---
+        warn = Gtk.Label()
+        warn.set_markup(
+            "<small><i>Active Low: GPIO LOW = headphones on\n"
+            "(for wiring GPIO to jack detect pin via resistor)\n\n"
+            "Active High: GPIO HIGH = headphones on\n"
+            "(for wiring GPIO to external amp enable)</i></small>"
+        )
+        warn.set_xalign(0.0)
+        col.pack_start(warn, False, False, 4)
+
+        # --- Restart notice (hidden until a change is made) ---
+        self.restart_label = Gtk.Label()
+        self.restart_label.set_markup(
+            "<b>Restart required for GPIO changes to take effect.</b>"
+        )
+        self.restart_label.set_xalign(0.0)
+        self.restart_label.set_no_show_all(True)
+        col.pack_start(self.restart_label, False, False, 4)
+
+        self.connect("delete-event", self._on_close)
+        self.show_all()
+
+    def _on_changed(self, *_):
+        new_pin = int(self.pin_spin.get_value())
+        new_active_high = (self.mode_combo.get_active_id() == "high")
+
+        changed = (new_pin != self.app.gpio_pin or
+                   new_active_high != self.app.gpio_active_high)
+
+        if changed:
+            self.app.cfg["gpio_pin"] = new_pin
+            self.app.cfg["gpio_active_high"] = new_active_high
+            save_config(self.app.cfg)
+            self.restart_label.show()
+            self._needs_restart = True
+
+    def _on_close(self, *_):
+        self.hide()
+        return True
+
+# ---------------------------------------------------------------------------
 # Main tray application
 # ---------------------------------------------------------------------------
 class VolumeControlApp:
@@ -288,15 +372,17 @@ class VolumeControlApp:
         self.mute = bool(self.cfg["mute"])
         self.headphones = bool(self.cfg["headphones"])
         self.gpio_pin = int(self.cfg["gpio_pin"])
+        self.gpio_active_high = bool(self.cfg["gpio_active_high"])
 
         # Initialise GPIO (non-fatal if it fails)
-        gpio_init(self.gpio_pin, self.headphones)
+        gpio_init(self.gpio_pin, self.gpio_active_high, self.headphones)
 
         # Apply persisted audio state
         wpctl_set_volume(self.volume)
         wpctl_set_mute(self.mute)
 
         self.win = None
+        self.settings_win = None
         self._menu_updating = False
 
         # --- AppIndicator ---
@@ -336,6 +422,10 @@ class VolumeControlApp:
         self.menu.append(self.m_hp)
 
         self.menu.append(Gtk.SeparatorMenuItem())
+
+        m_settings = Gtk.MenuItem(label="Settings…")
+        m_settings.connect("activate", self._on_open_settings)
+        self.menu.append(m_settings)
 
         m_quit = Gtk.MenuItem(label="Quit")
         m_quit.connect("activate", self._on_quit)
@@ -421,6 +511,15 @@ class VolumeControlApp:
             self.win.destroy()
         self.win = VolumeWindow(self)
         self.win.present()
+
+    def _on_open_settings(self, *_):
+        if self.settings_win and self.settings_win.get_visible():
+            self.settings_win.present()
+            return
+        if self.settings_win:
+            self.settings_win.destroy()
+        self.settings_win = SettingsWindow(self)
+        self.settings_win.present()
 
     def _on_menu_mute(self, widget):
         if self._menu_updating:
