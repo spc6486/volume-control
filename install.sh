@@ -75,7 +75,7 @@ apt-get install -y -qq \
     python3-gi gir1.2-gtk-3.0 \
     gir1.2-ayatanaappindicator3-0.1 \
     ayatana-indicator-application \
-    python3-gpiozero pipewire-bin >/dev/null
+    python3-gpiozero pipewire-bin pulseaudio-utils >/dev/null
 info "Dependencies installed"
 
 # ── User groups ──────────────────────────────────────────────────────────────

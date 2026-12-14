@@ -1,5 +1,7 @@
 # Volume Control
 
+**Version 1.2.0**
+
 A Python GTK3 system tray app providing volume control, mute toggle, and
 headphone amplifier GPIO switching for Raspberry Pi running Wayland.
 
@@ -35,7 +37,11 @@ thumb, plus Mute and Headphones checkboxes side-by-side.
 
 **PipeWire integration:**
 - Volume and mute controlled via `wpctl`
-- Polls PipeWire every 5 seconds to catch external changes and sync the UI
+- Version 1.2.0 watches sink, card and server changes with `pactl subscribe`
+  (pulseaudio-utils). It combines events over 200 ms and reads the default
+  output with `wpctl`. Stream events alone do not trigger queries.
+- If the subscription exits it reconnects with a 1–30 second backoff.
+  A one-minute check covers missed events and missing subscriptions.
 
 **Persistence:**
 - Volume, mute, and headphones state saved to `~/.config/volume-control/config.json`
@@ -45,7 +51,8 @@ thumb, plus Mute and Headphones checkboxes side-by-side.
 
 - Raspberry Pi (tested on Pi 5)
 - Raspberry Pi OS Bookworm or later (Wayland / labwc)
-- PipeWire audio stack (default on current Pi OS)
+- PipeWire with WirePlumber (`wpctl`) and PipeWire-Pulse
+- `pulseaudio-utils` for `pactl subscribe` (installed by `install.sh`)
 
 ## Installation
 
@@ -60,6 +67,24 @@ nohup volume-control >/dev/null 2>&1 &
 ```
 
 The app will also start automatically on next login.
+
+## Upgrade and verify
+
+Quit the previous tray instance, update the checkout and rerun
+`sudo ./install.sh`. Start `volume-control` as the desktop user or log in
+again. Version 1.2.0 also changes shutdown handling so the tray can exit
+when HDMI is off.
+
+```bash
+cat /opt/volume-control/VERSION
+wpctl get-volume @DEFAULT_AUDIO_SINK@
+python3 tests/test_events.py
+```
+
+Run the test from the source checkout with the GTK dependencies installed.
+It checks the event filter without changing volume or GPIO. To verify live
+sync, change the volume from another desktop control and check the tray,
+then restore the original level.
 
 ## Uninstall
 

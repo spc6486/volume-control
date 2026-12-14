@@ -23,6 +23,8 @@ import json
 import fcntl
 import signal
 import subprocess
+import threading
+import time
 import re
 
 # ---------------------------------------------------------------------------
@@ -361,6 +363,76 @@ class SettingsWindow(Gtk.Window):
 # ---------------------------------------------------------------------------
 # Main tray application
 # ---------------------------------------------------------------------------
+def relevant_event(line):
+    # LC_ALL=C makes pactl's facility names predictable. Ignore stream events.
+    return bool(re.search(r" on (sink|server|card)(?: #|$)", line.strip()))
+
+
+class VolumeEvents:
+    """Keep blocking subscription reads off the GTK thread."""
+
+    def __init__(self, refresh):
+        self.refresh = refresh
+        self.pending = None
+        self.stop = threading.Event()
+        self.proc = None
+        self.worker = threading.Thread(target=self._listen, daemon=True)
+        self.worker.start()
+        self.timer = GLib.timeout_add_seconds(60, self._reconcile)
+
+    def _listen(self):
+        delay = 1
+        while not self.stop.is_set():
+            started = time.monotonic()
+            try:
+                with subprocess.Popen(
+                    ["pactl", "subscribe"], stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, text=True, errors="replace",
+                    env=dict(os.environ, LC_ALL="C"),
+                ) as proc:
+                    self.proc = proc
+                    if self.stop.is_set():
+                        proc.terminate()
+                        return
+                    GLib.idle_add(self._schedule)
+                    for line in proc.stdout:
+                        if relevant_event(line):
+                            GLib.idle_add(self._schedule)
+            except OSError:
+                pass
+            finally:
+                self.proc = None
+            if time.monotonic() - started >= 10:
+                delay = 1
+            if self.stop.wait(delay):
+                return
+            delay = min(delay * 2, 30)
+
+    def _schedule(self):
+        if not self.stop.is_set() and self.pending is None:
+            self.pending = GLib.timeout_add(200, self._sync)
+        return False
+
+    def _sync(self):
+        self.pending = None
+        self.refresh()
+        return False
+
+    def _reconcile(self):
+        self._schedule()
+        return True
+
+    def close(self):
+        self.stop.set()
+        GLib.source_remove(self.timer)
+        if self.pending is not None:
+            GLib.source_remove(self.pending)
+        proc = self.proc
+        if proc is not None:
+            proc.terminate()
+        self.worker.join(timeout=2)
+
+
 class VolumeControlApp:
 
     def __init__(self):
@@ -396,8 +468,7 @@ class VolumeControlApp:
         # --- Tray menu ---
         self._build_menu()
 
-        # Periodic sync with PipeWire (catch external volume changes)
-        GLib.timeout_add_seconds(5, self._poll_pipewire)
+        self.events = VolumeEvents(self._poll_pipewire)
 
     def _build_menu(self):
         self.menu = Gtk.Menu()
@@ -498,7 +569,7 @@ class VolumeControlApp:
                 self._update_icon()
                 self._sync_widgets()
                 self._save()
-        return True  # keep polling
+
 
     # ------------------------------------------------------------------
     # Menu / window handlers
@@ -532,7 +603,7 @@ class VolumeControlApp:
         self.set_headphones(widget.get_active())
 
     def _on_quit(self, *_):
-        Gtk.main_quit()
+        self.loop.quit()
 
 # ---------------------------------------------------------------------------
 # Entry point
@@ -541,13 +612,17 @@ def main():
     acquire_lock()
     Gtk.init([])
 
-    # Graceful shutdown on SIGTERM/SIGINT
+    app = VolumeControlApp()
+    # Avoid the blocking GDK Wayland round trip on Gtk.main() exit with HDMI off.
+    app.loop = GLib.MainLoop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig,
-                             lambda *_: Gtk.main_quit() or True)
+                             lambda *_: app.loop.quit() or False)
 
-    VolumeControlApp()
-    Gtk.main()
+    try:
+        app.loop.run()
+    finally:
+        app.events.close()
 
 if __name__ == "__main__":
     main()
